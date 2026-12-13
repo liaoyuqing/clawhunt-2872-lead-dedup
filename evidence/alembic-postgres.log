@@ -1,0 +1,28 @@
+# Alembic upgrade/downgrade on PostgreSQL 16 (commands run with cmd /c, stderr merged)
+# note: local absolute paths in this log were redacted to repo/ , site-packages/ , python.exe , JAVA_HOME .
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001, CRM lead dedup base tables and pg_trgm indexes.
+ALEMBIC_UPGRADE_EXIT=0
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+0001 (head)
+ALEMBIC_CURRENT_EXIT=0
+extension pg_trgm: ('pg_trgm', '1.6')
+tables: ['alembic_version', 'crm_change_log', 'crm_company', 'crm_contact', 'crm_lead', 'crm_lead_interaction']
+trgm indexes: ['ix_crm_company_name_trgm', 'ix_crm_lead_company_name_trgm']
+alembic_version: [('0001',)]
+similarity sample: 0.5
+crm_lead tenant columns: 7
+SCHEMA_VERIFY_EXIT=0
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0001 -> , CRM lead dedup base tables and pg_trgm indexes.
+ALEMBIC_DOWNGRADE_EXIT=0
+extension pg_trgm: ('pg_trgm', '1.6')
+tables: ['alembic_version']
+trgm indexes: []
+alembic_version: []
+similarity sample: 0.5
+crm_lead tenant columns: 0
+POST_DOWNGRADE_EXIT=0

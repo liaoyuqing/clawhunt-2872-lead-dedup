@@ -1,0 +1,5 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["pg: integration tests that need a live PostgreSQL 16 with pg_trgm"]
+filterwarnings = ["error::DeprecationWarning:alembic.*"]

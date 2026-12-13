@@ -1,0 +1,15 @@
+AC1 | create.status                | expected=201                          | actual=201                          | PASS
+# note: local absolute paths in this log were redacted to repo/ , site-packages/ , python.exe , JAVA_HOME .
+AC1 | hint.score                   | expected=100                          | actual=100                          | PASS
+AC1 | hint.match_type              | expected='mobile'                     | actual='mobile'                     | PASS
+AC1 | hint@181d                    | expected=None                         | actual=None                         | PASS
+AC1 | candidates@181d              | expected=0                            | actual=0                            | PASS
+AC2 | match_type                   | expected='existing_contact'           | actual='existing_contact'           | PASS
+AC2 | is_existing_member           | expected=True                         | actual=True                         | PASS
+AC2 | contact_id                   | expected='678706e5-d119-4115-9247-b678faca4c6e' | actual='678706e5-d119-4115-9247-b678faca4c6e' | PASS
+AC3 | merge.status                 | expected=200                          | actual=200                          | PASS
+AC3 | master.status                | expected='contacting'                 | actual='contacting'                 | PASS
+AC4 | merge.status                 | expected=409                          | actual=409                          | PASS
+AC4 | error.code                   | expected='converted_lead_immutable'   | actual='converted_lead_immutable'   | PASS
+RESULT: PASS
+AC_DEMO_EXIT=0
