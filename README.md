@@ -67,7 +67,7 @@ python -m pytest -q
 
 # 四条验收场景的接口重放
 python scripts/ac_demo.py
-# 期望：11 行 PASS，末行 RESULT: PASS
+# 期望：12 行 PASS（共 13 行输出），末行 RESULT: PASS
 ```
 
 `pg_trgm` 对 CJK 的分词依赖数据库 libc locale：必须用 UTF-8 locale 建库（例如 `LC_COLLATE='en_US.utf8' LC_CTYPE='en_US.utf8' TEMPLATE template0`）。在 C locale 下 `pg_trgm` 会把每个汉字当作分隔符，`similarity()` 恒为 0，70 分档永不命中。迁移脚本会执行 `CREATE EXTENSION IF NOT EXISTS pg_trgm`，需要建库账号具备该权限或由 DBA 预先安装。
