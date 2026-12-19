@@ -28,8 +28,9 @@ crm/dedup/text.py         # 手机号归一、trigram 相似度（SQLite 回退�
 migrations/versions/0001_lead_dedup.py
 tests/                    # pytest 用例（AC1–AC4 + 规则/权限/边界 + PG 集成）
 scripts/ac_demo.py        # 通过 HTTP 接口重放四条验收场景，打印 PASS 行
+scripts/http_pg_repro.py  # 对 PostgreSQL 16 上的 uvicorn 服务经真实 HTTP 复现 AC2 / AC4
 docs/checks/ac-states.log # 测试运行生成的 AC 状态日志
-evidence/                 # 本机真实执行日志
+evidence/                 # 真实执行日志：pytest（SQLite / PostgreSQL 16）、alembic、ac-demo、http-postgres
 ```
 
 ## 环境变量
@@ -41,7 +42,7 @@ evidence/                 # 本机真实执行日志
 | `CRM_LEAD_TRGM_THRESHOLD` | `0.7` | 企业名称 trigram 相似度阈值（70 分档） |
 | `CRM_LEAD_MERGE_MAX` | `10` | 单次合并允许的被合并记录上限 |
 | `CRM_AUDIT_CHANNEL` | `table` | `table` 写 `crm_change_log`；`stub` 时 `record_change` 为空实现 |
-| `CRM_TEST_PG_DSN` | 空 | 设置后运行 PostgreSQL 集成用例；不设置则跳过 |
+| `CRM_TEST_PG_DSN` | 空 | 设置后整个测试套件（全部用例，含 HTTP 接口用例）改连该 PostgreSQL 16 数据库，表与索引由 `alembic upgrade head` 建；不设置则走 SQLite 内存快速路径，2 条 PostgreSQL 专用用例跳过 |
 
 ## 安装与运行
 
@@ -56,21 +57,38 @@ python -m alembic upgrade head
 export CRM_DATABASE_URL='postgresql+psycopg://<user>:<password>@<db-host>:<port>/<db>'
 python -m uvicorn app.main:app --host <bind-host> --port <service-port>
 
-# 单元测试（SQLite，无需数据库）
+# 本地快速路径（不设 CRM_TEST_PG_DSN：每条用例一个独立 SQLite 内存库，无需数据库；2 条 PostgreSQL 专用用例 skip）
 python -m pytest -q
 # 期望：38 passed, 2 skipped
 
-# 全量（含 PostgreSQL 集成用例）
+# PostgreSQL 16 全量（全部 40 条用例都连 PostgreSQL，包括所有 client / HTTP 与 db / session_factory 用例）
 export CRM_TEST_PG_DSN='postgresql+psycopg://<user>:<password>@<db-host>:<port>/<test-db>'
 python -m pytest -q
-# 期望：40 passed
+# 期望：40 passed（0 skipped）
+# pytest 首部会打印 database 行：PostgreSQL 16 ... schema via alembic upgrade head ...; server ..., encoding=..., lc_collate=..., lc_ctype=...
 
 # 四条验收场景的接口重放
 python scripts/ac_demo.py
 # 期望：12 行 PASS（共 13 行输出），末行 RESULT: PASS
+
+# 真实 HTTP 复现 AC2 / AC4（需先对同一 PostgreSQL 16 库执行 alembic upgrade head 并启动 uvicorn，见下节）
+# 终端 A：export CRM_DATABASE_URL='postgresql+psycopg://<user>:<password>@<db-host>:<port>/<db>'
+#         python -m uvicorn app.main:app --host <bind-host> --port <service-port>
+# 终端 B：export CRM_DATABASE_URL='postgresql+psycopg://<user>:<password>@<db-host>:<port>/<db>'
+#         export CRM_HTTP_BASE_URL='http://<service-host>:<service-port>'
+#         python scripts/http_pg_repro.py
+# 期望：AC2 / AC4 全部断言 PASS，末行 RESULT: PASS (AC2 + AC4 over real HTTP on PostgreSQL 16)
 ```
 
 `pg_trgm` 对 CJK 的分词依赖数据库 libc locale：必须用 UTF-8 locale 建库（例如 `LC_COLLATE='en_US.utf8' LC_CTYPE='en_US.utf8' TEMPLATE template0`）。在 C locale 下 `pg_trgm` 会把每个汉字当作分隔符，`similarity()` 恒为 0，70 分档永不命中。迁移脚本会执行 `CREATE EXTENSION IF NOT EXISTS pg_trgm`，需要建库账号具备该权限或由 DBA 预先安装。
+
+### 测试数据库模式（`tests/conftest.py`）
+
+- **默认 SQLite 快速路径**（未设置 `CRM_TEST_PG_DSN`）：`session_factory` 为每条用例新建独立的内存 SQLite 引擎并用 `Base.metadata.create_all` 建表，用例结束 `drop_all`。38 条用例在 SQLite 上运行，`tests/test_pg_trgm.py` 的 2 条 PostgreSQL 专用用例 skip。pytest 首部打印 `database: SQLite in-memory, one fresh engine per test; PostgreSQL-only tests skipped`。
+- **PostgreSQL 16 全量模式**（设置了 `CRM_TEST_PG_DSN`）：整个测试会话只创建一个 PostgreSQL 引擎（session 级 `pg_engine`）。会话开始时临时把 `CRM_DATABASE_URL` 指向该 DSN，调用 Alembic 的 `command.upgrade(config, "head")` 执行 `alembic upgrade head` 建表、建 `pg_trgm` 与 GIN 索引（PostgreSQL 上不使用 `Base.metadata.create_all`），随后恢复环境变量。`client`（真实 FastAPI 路由的 TestClient 请求）、`db`、`session_factory` 以及 `tests/test_pg_trgm.py` 全部共用这一个引擎；`tests/test_pg_trgm.py` 不再跳过，也不再自建引擎或 `create_all` / `drop_all`。
+- **用例间隔离**：PostgreSQL 模式下每条用例前后执行 `TRUNCATE crm_lead_interaction, crm_lead, crm_contact, crm_company, crm_change_log RESTART IDENTITY CASCADE`，只清业务数据，`alembic_version` 与表结构保留。pytest 首部打印 `database: PostgreSQL 16 - CRM_TEST_PG_DSN set, all tests share one engine, schema via alembic upgrade head, TRUNCATE per test (alembic_version kept); server 16.16, encoding=UTF8, lc_collate=en_US.utf8, lc_ctype=en_US.utf8`（以实际连接的库为准）。
+- 证据：`evidence/pytest-postgres.log` 是 PostgreSQL 16 全量 `python -m pytest -v` 的原始输出（40 passed，exit 0）；`evidence/pytest.log` 是同一份代码在 SQLite 默认路径的原始输出（38 passed, 2 skipped，exit 0）；`evidence/http-postgres.log` 是对 Alembic 建好的 PostgreSQL 16 库启动 uvicorn 后用真实 HTTP 复现 AC2 / AC4 的请求与响应记录。
+- 仅 PostgreSQL 模式可用的两条：`tests/test_pg_trgm.py::test_python_trigram_matches_pg_trgm`（pg_trgm `similarity()` 与 Python trigram 实现一致）与 `tests/test_pg_trgm.py::test_dedup_and_merge_use_the_postgres_branch`（判重走 PostgreSQL SQL 分支并合并）。
 
 ## 判重规则（`crm/dedup/lead.py`）
 
@@ -148,7 +166,7 @@ curl -X POST 'http://<service-host>:<service-port>/api/crm/leads' \
 | 评分与窗口细节 | `tests/test_dedup_scoring.py` |
 | 合并保留规则 | `tests/test_merge_rules.py` |
 | 权限与参数边界 | `tests/test_api_permissions.py` |
-| PostgreSQL/pg_trgm 集成 | `tests/test_pg_trgm.py`（需 `CRM_TEST_PG_DSN`） |
+| PostgreSQL/pg_trgm 集成 | `tests/test_pg_trgm.py`（需 `CRM_TEST_PG_DSN`；设置后整个套件 40 条全部连 PostgreSQL 16 运行） |
 
 时间冻结：接口通过 `get_now` 依赖取当前时间，测试覆盖该依赖以固定时钟；判重与合并函数均接受显式 `now`。
 
@@ -156,5 +174,5 @@ curl -X POST 'http://<service-host>:<service-port>/api/crm/leads' \
 
 - 判重窗口按 `created_at` 计算，不含未来时间线索；线索改名后 `company_core_name` 由创建时的规则写入，名称变更需同步重算（本单未含线索编辑接口）。
 - `duplicate_hint` 是无状态计算结果，不落库；需要留痕时由 `crm_change_log` 或调用方记录。
-- SQLite 仅用于测试：trigram 用 Python 实现同公式兜底，生产路径始终走 `pg_trgm`。
+- SQLite 仅用于本地快速测试：trigram 用 Python 实现同公式兜底。设置 `CRM_TEST_PG_DSN` 后全部 40 条用例都在 PostgreSQL 16 上运行，判重直接调用 pg_trgm 的 `similarity()` SQL，生产路径即此。
 - `pgvector` 属于订单统一技术栈，本单不涉及向量检索，迁移未创建该扩展。

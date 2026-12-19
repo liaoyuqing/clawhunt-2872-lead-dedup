@@ -1,0 +1,118 @@
+# HTTP reproduction of AC2 and AC4 on PostgreSQL 16: real uvicorn service, real HTTP requests through httpx
+# command: cd repo ; CRM_DATABASE_URL='postgresql+psycopg://<redacted>@<db-host>:<port>/<db>' python -m alembic upgrade head ; CRM_DATABASE_URL='postgresql+psycopg://<redacted>@<db-host>:<port>/<db>' python -m uvicorn app.main:app --host <bind-host> --port <service-port> ; (second shell) CRM_DATABASE_URL='postgresql+psycopg://<redacted>@<db-host>:<port>/<db>' CRM_HTTP_BASE_URL='http://<service-host>:<service-port>' python scripts/http_pg_repro.py ; real exit code 0
+# redaction: credentials -> <redacted>, database/service hosts and ports -> <db-host>/<port>, <bind-host>/<service-port>/<client-port>; no local absolute path appears in this log. The AC transcript below is the script output verbatim apart from those host labels.
+# environment: PostgreSQL 16.16, server_encoding UTF8, datcollate en_US.utf8, datctype en_US.utf8, pg_trgm 1.6 (UTF-8 locale database was required because pg_trgm needs CJK trigrams).
+# test database: CREATE DATABASE lw_2872_r1 TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'en_US.utf8' LC_CTYPE 'en_US.utf8'  (created empty; only this ticket's database touched)
+
+=== 1. Schema built by Alembic (not create_all) ===
+command: CRM_DATABASE_URL='postgresql+psycopg://<redacted>@<db-host>:<port>/<db>' python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001, CRM lead dedup base tables and pg_trgm indexes.
+ALEMBIC_UPGRADE_EXIT=0
+command: CRM_DATABASE_URL='postgresql+psycopg://<redacted>@<db-host>:<port>/<db>' python -m alembic current
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+0001 (head)
+ALEMBIC_CURRENT_EXIT=0
+schema verification on lw_2872_r1:
+  server_version: 16.16
+  server_encoding: UTF8
+  datcollate, datctype: ('en_US.utf8', 'en_US.utf8')
+  pg_trgm: 1.6
+  tables: ['alembic_version', 'crm_change_log', 'crm_company', 'crm_contact', 'crm_lead', 'crm_lead_interaction']
+  alembic_version: ['0001']
+
+=== 2. Service start: uvicorn with CRM_DATABASE_URL pointing at the Alembic-built PostgreSQL 16 database ===
+command: CRM_DATABASE_URL='postgresql+psycopg://<redacted>@<db-host>:<port>/<db>' python -m uvicorn app.main:app --host <bind-host> --port <service-port>
+uvicorn startup log (host/port labels redacted):
+  INFO:     Waiting for application startup.
+  INFO:     Application startup complete.
+  INFO:     Uvicorn running on http://<bind-host>:<service-port> (Press CTRL+C to quit)
+health probe: GET http://<bind-host>:<service-port>/healthz -> HTTP 200 {"status":"ok"}
+
+=== 3. Seed data: how it was written (scripts/http_pg_repro.py, function seed) ===
+The seed is written directly through SQLAlchemy ORM models on CRM_DATABASE_URL (no API call is used to seed):
+  with session: TRUNCATE crm_lead_interaction, crm_lead, crm_contact, crm_company, crm_change_log RESTART IDENTITY CASCADE
+  INSERT crm_company: name=深圳市前海智联科技发展有限公司, core_name=深圳市前海智联科技发展, lifecycle_status=active, owner_user_id=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+  INSERT crm_contact: company_id=<that company>, name=会员企业联系人, mobile=13800138000, mobile_norm=13800138000
+  INSERT crm_lead A: mobile=13800138000, company_name=深圳市前海智联科技发展有限公司, created_at=now-20d, status=new, owner_user_id=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+  INSERT crm_lead B: mobile=13700137000, company_name=深圳市前海智联科技发展有限公司南山分部, created_at=now-5d, status=new
+  all rows org_id=11111111-1111-1111-1111-111111111111, site_id=random uuid4, fictional data only; created_at/updated_at = real UTC now captured by app.core.clock.utcnow()
+The first candidates raise a 100-point mobile hit (lead A) and a 70-point pg_trgm name hit (lead B, similarity 0.71428573 >= 0.7); the contact of the active member enterprise triggers existing_contact + is_existing_member=true.
+seed output (verbatim from the script run):
+  === seed: direct SQLAlchemy inserts into the Alembic-migrated PostgreSQL 16 schema ===
+  seed clock (UTC): 2026-12-19T12:30:27.356388
+  crm_company: id=6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d name=深圳市前海智联科技发展有限公司 core_name=深圳市前海智联科技发展 lifecycle_status=active owner_user_id=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+  crm_contact: id=a004b016-078f-4bd3-ac41-0f6da3304f22 company_id=6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d name=会员企业联系人 mobile=13800138000 mobile_norm=13800138000
+  crm_lead A: id=d83cd13f-e87c-4bb3-a8bb-9d17aa2c5913 mobile=13800138000 company_name=深圳市前海智联科技发展有限公司 created_at=2026-11-29T12:30:27.356388 status=new owner_user_id=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+  crm_lead B: id=2b2a694a-5de9-4b06-8c24-c784c5a10680 mobile=13700137000 company_name=深圳市前海智联科技发展有限公司南山分部 created_at=2026-12-14T12:30:27.356388 status=new
+  pg_trgm similarity(MEMBER_NAME, SIMILAR_NAME) = 0.71428573
+
+=== 4. Real HTTP request/response transcript (identity is provided by the IAM stub headers X-User-Id / X-Org-Id / X-Perms) ===
+=== AC2: mobile hits a contact of an active member enterprise ===
+
+>>> POST <service-host>:<service-port>/api/crm/leads
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+    json: {"name": "老会员新需求", "mobile": "+86 138-0013-8000", "company_name": "深圳市前海智联科技发展有限公司"}
+<<< HTTP 201
+    json: {"lead": {"id": "dce80584-32ee-4814-8b0f-af64fe1dad0f", "org_id": "11111111-1111-1111-1111-111111111111", "site_id": "74d23c1b-4034-45f1-99e7-f5d79dd4d22c", "name": "老会员新需求", "mobile": "+86 138-0013-8000", "company_name": "深圳市前海智联科技发展有限公司", "status": "new", "owner_user_id": null, "initial_score": 0, "demand_summary": null, "source": "manual", "source_detail": null, "follow_up_due_at": null, "merged_into_id": null, "created_at": "2026-12-19T12:30:30.540353", "updated_at": "2026-12-19T12:30:30.540353", "deleted_at": null}, "duplicate_hint": {"lead_id": "d83cd13f-e87c-4bb3-a8bb-9d17aa2c5913", "match_type": "existing_contact", "score": 100, "owner_user_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "is_existing_member": true, "contact_id": "a004b016-078f-4bd3-ac41-0f6da3304f22", "company_id": "6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d"}}
+KEY AC2 duplicate_hint: {"match_type": "existing_contact", "score": 100, "is_existing_member": true, "contact_id": "a004b016-078f-4bd3-ac41-0f6da3304f22", "company_id": "6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d", "lead_id": "d83cd13f-e87c-4bb3-a8bb-9d17aa2c5913", "owner_user_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
+
+>>> GET <service-host>:<service-port>/api/crm/leads/dce80584-32ee-4814-8b0f-af64fe1dad0f/duplicates
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+<<< HTTP 200
+    json: {"lead_id": "dce80584-32ee-4814-8b0f-af64fe1dad0f", "is_existing_member": true, "contact_id": "a004b016-078f-4bd3-ac41-0f6da3304f22", "company_id": "6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d", "candidates": [{"lead_id": "d83cd13f-e87c-4bb3-a8bb-9d17aa2c5913", "match_type": "mobile", "score": 100, "owner_user_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "is_existing_member": true, "contact_id": "a004b016-078f-4bd3-ac41-0f6da3304f22", "company_id": "6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d", "created_at": "2026-11-29T12:30:27.356388"}, {"lead_id": "2b2a694a-5de9-4b06-8c24-c784c5a10680", "match_type": "company_name", "score": 70, "owner_user_id": null, "is_existing_member": true, "contact_id": "a004b016-078f-4bd3-ac41-0f6da3304f22", "company_id": "6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d", "created_at": "2026-12-14T12:30:27.356388"}]}
+KEY AC2 duplicates: {"lead_id": "dce80584-32ee-4814-8b0f-af64fe1dad0f", "is_existing_member": true, "contact_id": "a004b016-078f-4bd3-ac41-0f6da3304f22", "company_id": "6a5e31c5-add2-49d2-b8fb-f7e4cb497c5d", "candidates": [{"lead_id": "d83cd13f-e87c-4bb3-a8bb-9d17aa2c5913", "match_type": "mobile", "score": 100, "is_existing_member": true}, {"lead_id": "2b2a694a-5de9-4b06-8c24-c784c5a10680", "match_type": "company_name", "score": 70, "is_existing_member": true}]}
+PASS AC2: existing_contact + is_existing_member=true; GET duplicates also returns the pg_trgm company_name candidate at 70 points
+
+=== AC4: converted lead as a duplicate record returns 409 ===
+
+>>> POST <service-host>:<service-port>/api/crm/leads
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+    json: {"name": "AC4 主记录", "mobile": "13600136000", "status": "new"}
+<<< HTTP 201
+    json: {"lead": {"id": "303002b4-4499-4557-bdee-483039e6d13d", "org_id": "11111111-1111-1111-1111-111111111111", "site_id": "77bf6adb-3873-4fc1-8c4a-b80ee425b456", "name": "AC4 主记录", "mobile": "13600136000", "company_name": null, "status": "new", "owner_user_id": null, "initial_score": 0, "demand_summary": null, "source": "manual", "source_detail": null, "follow_up_due_at": null, "merged_into_id": null, "created_at": "2026-12-19T12:30:31.690252", "updated_at": "2026-12-19T12:30:31.690252", "deleted_at": null}, "duplicate_hint": null}
+
+>>> POST <service-host>:<service-port>/api/crm/leads
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+    json: {"name": "AC4 已成交记录", "mobile": "13500135000", "status": "converted"}
+<<< HTTP 201
+    json: {"lead": {"id": "b7e987c5-36ba-4e1a-beaa-d9ee577d849a", "org_id": "11111111-1111-1111-1111-111111111111", "site_id": "44238500-f294-4583-a274-64293fffa816", "name": "AC4 已成交记录", "mobile": "13500135000", "company_name": null, "status": "converted", "owner_user_id": null, "initial_score": 0, "demand_summary": null, "source": "manual", "source_detail": null, "follow_up_due_at": null, "merged_into_id": null, "created_at": "2026-12-19T12:30:32.042301", "updated_at": "2026-12-19T12:30:32.042301", "deleted_at": null}, "duplicate_hint": null}
+created master_id=303002b4-4499-4557-bdee-483039e6d13d status=new; converted_id=b7e987c5-36ba-4e1a-beaa-d9ee577d849a status=converted
+
+>>> POST <service-host>:<service-port>/api/crm/leads/merge
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+    json: {"master_id": "303002b4-4499-4557-bdee-483039e6d13d", "duplicate_ids": ["b7e987c5-36ba-4e1a-beaa-d9ee577d849a"], "confirm": true}
+<<< HTTP 409
+    json: {"detail": {"code": "converted_lead_immutable", "message": "converted lead can only be a master record", "lead_id": "b7e987c5-36ba-4e1a-beaa-d9ee577d849a"}}
+KEY AC4 409 detail: {"code": "converted_lead_immutable", "message": "converted lead can only be a master record", "lead_id": "b7e987c5-36ba-4e1a-beaa-d9ee577d849a"}
+
+>>> GET <service-host>:<service-port>/api/crm/leads/303002b4-4499-4557-bdee-483039e6d13d
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+<<< HTTP 200
+    json: {"id": "303002b4-4499-4557-bdee-483039e6d13d", "org_id": "11111111-1111-1111-1111-111111111111", "site_id": "77bf6adb-3873-4fc1-8c4a-b80ee425b456", "name": "AC4 主记录", "mobile": "13600136000", "company_name": null, "status": "new", "owner_user_id": null, "initial_score": 0, "demand_summary": null, "source": "manual", "source_detail": null, "follow_up_due_at": null, "merged_into_id": null, "created_at": "2026-12-19T12:30:31.690252", "updated_at": "2026-12-19T12:30:31.690252", "deleted_at": null}
+KEY AC4 master after conflict: {"status": "new", "merged_into_id": null, "deleted_at": null}
+
+>>> GET <service-host>:<service-port>/api/crm/leads/b7e987c5-36ba-4e1a-beaa-d9ee577d849a
+    headers: {"X-User-Id": "22222222-2222-2222-2222-222222222222", "X-Org-Id": "11111111-1111-1111-1111-111111111111", "X-Perms": "crm.lead.create,crm.lead.read,crm.lead.merge"}
+<<< HTTP 200
+    json: {"id": "b7e987c5-36ba-4e1a-beaa-d9ee577d849a", "org_id": "11111111-1111-1111-1111-111111111111", "site_id": "44238500-f294-4583-a274-64293fffa816", "name": "AC4 已成交记录", "mobile": "13500135000", "company_name": null, "status": "converted", "owner_user_id": null, "initial_score": 0, "demand_summary": null, "source": "manual", "source_detail": null, "follow_up_due_at": null, "merged_into_id": null, "created_at": "2026-12-19T12:30:32.042301", "updated_at": "2026-12-19T12:30:32.042301", "deleted_at": null}
+KEY AC4 converted after conflict: {"status": "converted", "merged_into_id": null, "deleted_at": null}
+PASS AC4: converted as duplicate -> HTTP 409 converted_lead_immutable; master remains new and converted row is untouched
+
+RESULT: PASS (AC2 + AC4 over real HTTP on PostgreSQL 16)
+
+=== 5. uvicorn access log of the same run (local host and client ports redacted) ===
+  INFO:     <bind-host>:<client-port> - "GET /healthz HTTP/1.1" 200 OK
+  INFO:     <bind-host>:<client-port> - "POST /api/crm/leads HTTP/1.1" 201 Created
+  INFO:     <bind-host>:<client-port> - "GET /api/crm/leads/dce80584-32ee-4814-8b0f-af64fe1dad0f/duplicates HTTP/1.1" 200 OK
+  INFO:     <bind-host>:<client-port> - "POST /api/crm/leads HTTP/1.1" 201 Created
+  INFO:     <bind-host>:<client-port> - "POST /api/crm/leads HTTP/1.1" 201 Created
+  INFO:     <bind-host>:<client-port> - "POST /api/crm/leads/merge HTTP/1.1" 409 Conflict
+  INFO:     <bind-host>:<client-port> - "GET /api/crm/leads/303002b4-4499-4557-bdee-483039e6d13d HTTP/1.1" 200 OK
+  INFO:     <bind-host>:<client-port> - "GET /api/crm/leads/b7e987c5-36ba-4e1a-beaa-d9ee577d849a HTTP/1.1" 200 OK
+
+=== 6. Exit status ===
+HTTP_REPRO_EXIT=0
+RESULT: PASS (AC2 + AC4 over real HTTP on PostgreSQL 16)
